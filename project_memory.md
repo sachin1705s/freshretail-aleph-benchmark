@@ -89,8 +89,25 @@ These paper numbers are daily reference metrics and do not include seven-day agg
 
 ## Pending next steps
 
-1. Retrieve or rerun the Aleph API `fit()` → `fine_tune()` metrics.
-2. Correct the no-stockout mask to be day-by-day for all models.
-3. Compare fine-tuned Aleph against the linear and hybrid controls.
+1. Correct the no-stockout mask to be day-by-day for all models.
+2. Treat the bounded CUDA API metrics as the latest completed API results;
+   no full raw/recovered API run completed.
+3. Optionally rerun the full job with the chunked calibration patch and a
+   durable external runner before replacing the pilot headline.
 4. Optionally add a true nonlinear Aleph head rather than the external residual workaround.
 5. Avoid spending more compute on recovered-demand TFT unless specifically requested.
+
+## CUDA API rerun (2026-12-24)
+
+- Upstream Aleph is checked out at `/Users/sachin/aleph-upstream`, commit
+  `db5f52dd16a74781603a3ac0b0f5c41ebcfdbb1f`.
+- `modal_aleph_finetune.py` now uses the upstream source, Modal A10G, CUDA
+  PyTorch, and `base.bind_device("cuda")`; it also emits the residual hybrid
+  metrics.
+- Raw: fine-tuned WAPE/WPE `69.69% / -11.08%`; hybrid `39.57% / -0.14%`.
+- Recovered: fine-tuned WAPE/WPE `73.60% / -0.68%`; hybrid `43.36% / +14.18%`.
+- Run size was 25,000 fit, 5,000 fine-tune, and 1,000 test examples per track;
+  artifacts are in `/data/full/aleph_fit_finetune_metrics.json`.
+
+See [`CONVERSATION_LOG.md`](CONVERSATION_LOG.md) for the complete run history,
+failure modes, and artifact truth table.

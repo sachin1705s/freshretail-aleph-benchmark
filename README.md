@@ -1,6 +1,7 @@
 # FreshRetailNet × Aleph benchmark
 
-Modal-first experiment harness for comparing:
+Modal-first experiment harness for comparing demand forecasts on
+FreshRetailNet-50K:
 
 - TFT on raw sales
 - TFT on recovered demand
@@ -9,20 +10,62 @@ Modal-first experiment harness for comparing:
 - city-level specialists
 - DLinear specialists
 
-The Modal Volume `fresh-retail-aleph-benchmark` stores data, caches, model
-checkpoints, metrics, and plots. Local storage is limited to this orchestration
-code and small summaries.
+The repository contains the orchestration code, feature engineering, reports,
+and run history. The Modal Volume `fresh-retail-aleph-benchmark` stores the
+large dataset, caches, model checkpoints, metrics, and plots; those files are
+not duplicated in Git.
 
-## First pilot
+## Project map
+
+| File | Purpose |
+|---|---|
+| `modal_benchmark.py` | Pilot, full data preparation, and linear Aleph-style benchmark |
+| `lag_features.py` | Leakage-safe lag, rolling, calendar, promotion, and weather features |
+| `modal_recovery.py` | DLinear latent-demand recovery |
+| `modal_aleph_rolling.py` | Five rolling-origin Aleph evaluation |
+| `modal_aleph_finetune.py` | Aleph API `fit()` → `fine_tune()` experiment on CUDA |
+| `modal_aleph_nonlinear.py` | Residual boosting correction |
+| `modal_aleph_pure_compare.py` | Pure nonlinear and hybrid comparison |
+| `modal_tft.py` / `modal_tft_recovered.py` | TFT baselines |
+| `benchmark_report.md` | Results-focused report |
+| `EXPERIMENT_LOG.md` | Reconstructed experiment timeline and artifact index |
+| `CONVERSATION_LOG.md` | Fine-tuning handoff, failures, and truth table |
+
+## Requirements
+
+- Python 3.11+
+- A configured [Modal](https://modal.com/) account and CLI
+- Access to the `fresh-retail-aleph-benchmark` Modal Volume
+- A local checkout of the upstream Aleph source for the API runner. By default
+  the runner expects it at `../aleph-upstream/src`; override this with
+  `ALEPH_SOURCE_DIR=/path/to/aleph/src`.
+
+The lightweight runners install their own dependencies inside Modal images.
+The repository intentionally does not vendor the multi-million-row dataset or
+the upstream Aleph implementation.
+
+## Run the benchmark
+
+From this directory:
 
 ```bash
-cd /Users/sachin/freshretail-aleph-benchmark
 modal run modal_benchmark.py
 ```
 
 The first run only streams a few rows from FreshRetailNet-50K and writes
 `/data/metadata.json` in the Modal Volume. It does not download the full
 dataset or start GPU training.
+
+To launch the CUDA Aleph API experiment:
+
+```bash
+ALEPH_SOURCE_DIR=/path/to/aleph/src modal run -d modal_aleph_finetune.py
+modal run modal_aleph_finetune.py::get_status
+```
+
+The fine-tuning runner requests an H100 and writes checkpoints and metrics
+under `/data/full/`. It uses all rows by default; set the three `*_SAMPLE_SIZE`
+constants in `modal_aleph_finetune.py` for a bounded smoke test.
 
 ## Current results
 
@@ -57,6 +100,13 @@ Table 3](https://arxiv.org/html/2505.16319v6#S5.T3).
 For the full reconstructed run log, link behavior, caveats, and artifact index,
 see [`EXPERIMENT_LOG.md`](EXPERIMENT_LOG.md) and
 [`benchmark_report.md`](benchmark_report.md).
+
+The complete conversation/run handoff and artifact truth table are in
+[`CONVERSATION_LOG.md`](CONVERSATION_LOG.md).
+
+The API fine-tuning numbers currently available are from a bounded CUDA run.
+The full H100 run did not produce final raw/recovered metrics, so it is not
+presented as a completed result.
 
 ## Temporal context
 

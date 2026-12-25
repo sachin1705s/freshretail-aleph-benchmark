@@ -92,6 +92,38 @@ the runner. The GitHub, Hugging Face, and arXiv entries above are browser links.
 - Progress messages are stored in the Modal Dict named
   `fresh-retail-aleph-finetune-status` by the runner.
 
+### 7. CUDA Aleph API rerun — 2026-12-24
+
+- Retrieved `Aquinf03/aleph` at commit
+  `db5f52dd16a74781603a3ac0b0f5c41ebcfdbb1f` into `/Users/sachin/aleph-upstream`.
+- Updated `modal_aleph_finetune.py` to package that source, install CUDA PyTorch,
+  request an A10G, bind Aleph's GQA backbone to `cuda`, and add the residual
+  boosting hybrid stage after fine-tuning.
+- The run verified one NVIDIA A10 (`torch 2.16.0+cu132`, CUDA capability 8.6).
+- Raw and recovered tracks each used 25,000 fit rows, 5,000 fine-tune rows, and
+  1,000 test rows. Results:
+
+  | Track | Fine-tuned WAPE | Fine-tuned WPE | Hybrid WAPE | Hybrid WPE |
+  |---|---:|---:|---:|---:|
+  | Raw sales | 69.69% | −11.08% | 39.57% | −0.14% |
+  | Recovered demand | 73.60% | −0.68% | 43.36% | +14.18% |
+
+- The metrics are from the bounded CUDA API rerun and should not replace the
+  earlier full-pilot hybrid table without a full-size evaluation.
+
+### 8. Full CUDA closure — 2026-12-25
+
+- Full-run target was 2,750,000 fit rows, 399,238 fine-tune rows, and 50,000
+  evaluation rows per raw/recovered track on an H100 80GB.
+- The first full H100 attempt reached 100% raw fit encoding but failed during
+  Aleph's unchunked calibration prediction with CUDA OOM.
+- A later attempt added chunked fit and prediction encoding, but the detached
+  job was canceled near the end of raw fit and never produced final metrics.
+- No full raw/recovered API fine-tuning result exists. The only valid API
+  metrics currently available are the bounded CUDA results in section 7.
+- The complete conversation/run handoff is recorded in
+  [`CONVERSATION_LOG.md`](CONVERSATION_LOG.md).
+
 ## Final artifact index
 
 ### Local files

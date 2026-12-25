@@ -3,27 +3,48 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import modal
 
 APP_NAME = "fresh-retail-aleph-finetune"
 VOLUME_NAME = "fresh-retail-aleph-benchmark"
-FIT_SAMPLE_SIZE = 25_000
-FINETUNE_SAMPLE_SIZE = 5_000
-TEST_SAMPLE_SIZE = 10_000
+# Set these to integers for a deterministic smoke test. ``None`` uses every
+# available row in each split; the full run is intentionally expensive.
+FIT_SAMPLE_SIZE = None
+FINETUNE_SAMPLE_SIZE = None
+TEST_SAMPLE_SIZE = None
+ALEPH_SOURCE_DIR = os.environ.get(
+    "ALEPH_SOURCE_DIR",
+    str(Path(__file__).resolve().parent.parent / "aleph-upstream" / "src"),
+)
+ALEPH_COMMIT = "db5f52dd16a74781603a3ac0b0f5c41ebcfdbb1f"
 
 app = modal.App(APP_NAME)
 volume = modal.Volume.from_name(VOLUME_NAME, create_if_missing=True)
 image = (
     modal.Image.debian_slim(python_version="3.11")
-    .pip_install("pandas>=2.2", "numpy>=1.26", "pyarrow>=15", "pillow>=11")
-    .add_local_dir("/private/tmp/aleph-repo/src", remote_path="/root/aleph")
+    .pip_install(
+        "pandas>=2.2",
+        "numpy>=1.26",
+        "pyarrow>=15",
+        "pillow>=11",
+        "scikit-learn>=1.5",
+        "torch>=2.2",
+    )
+    .add_local_dir(ALEPH_SOURCE_DIR, remote_path="/root/aleph")
     .add_local_dir(".", remote_path="/root/project")
 )
 
 
-@app.function(image=image, volumes={"/data": volume}, timeout=14400, memory=32768)
+@app.function(
+    image=image,
+    gpu="H100",
+    volumes={"/data": volume},
+    timeout=28800,
+    memory=32768,
+)
 def run_fit_finetune() -> dict:
     import sys
     import threading
@@ -35,6 +56,8 @@ def run_fit_finetune() -> dict:
     import pandas as pd
     from lag_features import add_direct_targets, add_next_day_lags, daily_frame
     from aleph import Predictor, Range, Schema
+    from aleph.device import probe
+    from sklearn.ensemble import HistGradientBoostingRegressor
 
     status_store = modal.Dict.from_name(
         "fresh-retail-aleph-finetune-status", create_if_missing=True
@@ -69,6 +92,13 @@ def run_fit_finetune() -> dict:
 
     threading.Thread(target=heartbeat, daemon=True).start()
     write_status("starting")
+    devices = probe()
+    if not devices.get("cuda"):
+        raise RuntimeError(f"CUDA was requested for Aleph fine-tuning but is unavailable: {devices}")
+    progress(
+        f"CUDA ready: {devices.get('cuda_name')} ({devices.get('cuda_count')} GPU(s)); "
+        f"Aleph source commit={ALEPH_COMMIT}"
+    )
 
     root = Path("/data/full")
     progress("loading source and recovered-demand parquet files")
@@ -124,14 +154,15 @@ def run_fit_finetune() -> dict:
         columns = feature_columns + target_columns
         frame[columns].to_parquet(path, index=False)
 
-    def score(model, test_path: Path, gold_frame: pd.DataFrame) -> dict:
-        results = model.predict(test_path, schema=schema)
-        pred = np.asarray(
+    def predict_matrix(model, path: Path) -> np.ndarray:
+        results = model.predict(path, schema=schema)
+        return np.asarray(
             [[float(result.values[column]) for column in target_columns] for result in results],
             dtype=float,
         )
+
+    def score_predictions(pred: np.ndarray, gold_frame: pd.DataFrame) -> dict:
         gold = gold_frame[target_columns].to_numpy(dtype=float)
-        denom = np.abs(gold).sum() or 1.0
         no_stockout = gold_frame["stockout_6_22"].to_numpy() == 0
 
         def metrics(mask):
@@ -148,6 +179,10 @@ def run_fit_finetune() -> dict:
             "no_open_stockout": metrics(no_stockout),
         }
 
+    def score(model, test_path: Path, gold_frame: pd.DataFrame) -> tuple[np.ndarray, dict]:
+        pred = predict_matrix(model, test_path)
+        return pred, score_predictions(pred, gold_frame)
+
     def run_track(name: str, model_features: pd.DataFrame, finetune_features: pd.DataFrame):
         progress(f"[{name}] preparing fit, calibration, and test manifests")
         train = model_features[model_features["dt"] <= train_max - pd.Timedelta(days=7)].copy()
@@ -162,15 +197,15 @@ def run_fit_finetune() -> dict:
         # current backbone encodes each tabular example in a Python loop.
         # Use deterministic representative samples for the fit/tune stages;
         # keep the test slice unchanged for comparable evaluation.
-        if len(train) > FIT_SAMPLE_SIZE:
+        if FIT_SAMPLE_SIZE is not None and len(train) > FIT_SAMPLE_SIZE:
             train = train.sample(FIT_SAMPLE_SIZE, random_state=42).sort_values(
                 ["store_id", "product_id", "dt"]
             )
-        if len(calibration) > FINETUNE_SAMPLE_SIZE:
+        if FINETUNE_SAMPLE_SIZE is not None and len(calibration) > FINETUNE_SAMPLE_SIZE:
             calibration = calibration.sample(FINETUNE_SAMPLE_SIZE, random_state=43).sort_values(
                 ["store_id", "product_id", "dt"]
             )
-        if len(test) > TEST_SAMPLE_SIZE:
+        if TEST_SAMPLE_SIZE is not None and len(test) > TEST_SAMPLE_SIZE:
             test = test.sample(TEST_SAMPLE_SIZE, random_state=44).sort_values(
                 ["store_id", "product_id", "dt"]
             )
@@ -185,36 +220,83 @@ def run_fit_finetune() -> dict:
             f"fine_tune={len(calibration):,}, test={len(test):,}"
         )
 
-        progress(f"[{name}] starting Predictor.fit")
-        parent = Predictor.load("aleph-base").fit(
-            train_path,
-            schema,
-            name=f"{name}-fit",
-            out=root / f"{name}_fit.json",
-            calibrate=False,
-        )
+        base = Predictor.load("aleph-base")
+        base.bind_device("cuda")
+        parent_checkpoint = root / f"{name}_fit.json"
+        parent = None
+        if parent_checkpoint.exists():
+            candidate = Predictor.load(parent_checkpoint)
+            if candidate.manifest().get("n_examples") == len(train):
+                parent = candidate
+                parent.bind_device("cuda")
+                progress(f"[{name}] reusing complete fit checkpoint")
+        if parent is None:
+            progress(f"[{name}] starting Predictor.fit")
+            parent = base.fit(
+                train_path,
+                schema,
+                name=f"{name}-fit",
+                out=parent_checkpoint,
+            )
         progress(f"[{name}] Predictor.fit complete; starting fine_tune")
         child = parent.fine_tune(
             calibration_path,
             schema,
             name=f"{name}-fine-tuned",
             out=root / f"{name}_fine_tuned.json",
+            # Full-data verification would run a second prediction pass over
+            # every fit row. The full evaluation below remains enabled; skip
+            # only this redundant anti-forgetting pass to keep GPU memory and
+            # runtime bounded.
             verify=False,
-            calibrate=False,
         )
         progress(f"[{name}] fine_tune complete; scoring fit and fine-tuned models")
-        fit_metrics = score(parent, test_path, test)
-        fine_tune_metrics = score(child, test_path, test)
+        _, fit_metrics = score(parent, test_path, test)
+        fine_pred, fine_tune_metrics = score(child, test_path, test)
+
+        # Preserve the benchmark's existing hybrid definition: Aleph's
+        # fine-tuned prediction plus a residual gradient-boosting correction
+        # learned on the recent calibration window.
+        calibration_pred = predict_matrix(child, calibration_path)
+        cal_gold = calibration[target_columns].to_numpy(dtype=float)
+        feature_cols = [c for c in feature_columns if c in calibration.columns]
+        x_cal = calibration[feature_cols].to_numpy(dtype=float)
+        x_test = test[feature_cols].to_numpy(dtype=float)
+        means = np.nanmean(x_cal, axis=0)
+        stds = np.nanstd(x_cal, axis=0)
+        means[~np.isfinite(means)] = 0.0
+        stds[(~np.isfinite(stds)) | (stds < 1e-8)] = 1.0
+        x_cal = np.nan_to_num((x_cal - means) / stds)
+        x_test = np.nan_to_num((x_test - means) / stds)
+        hybrid_pred = fine_pred.copy()
+        for index, column in enumerate(target_columns):
+            residual = cal_gold[:, index] - calibration_pred[:, index]
+            valid = np.isfinite(residual)
+            booster = HistGradientBoostingRegressor(
+                max_iter=120,
+                learning_rate=0.05,
+                max_leaf_nodes=31,
+                min_samples_leaf=50,
+                l2_regularization=1.0,
+                random_state=2025,
+            )
+            booster.fit(x_cal[valid], residual[valid])
+            hybrid_pred[:, index] = np.clip(
+                fine_pred[:, index] + booster.predict(x_test), 0.0, None
+            )
+        hybrid_metrics = score_predictions(hybrid_pred, test)
         progress(f"[{name}] scoring complete")
         return {
             "fit": fit_metrics,
             "fine_tune": fine_tune_metrics,
+            "hybrid": hybrid_metrics,
             "fit_examples": int(len(train)),
             "fine_tune_examples": int(len(calibration)),
+            "feature_count": len(feature_columns),
             "lineage": child.manifest(),
         }
 
-    raw_checkpoint = root / "aleph_raw_fit_finetune_metrics.json"
+    raw_checkpoint = root / "aleph_cuda_full_raw_fit_finetune_metrics.json"
     if raw_checkpoint.exists():
         progress("raw track checkpoint found; loading persisted raw metrics")
         raw_metrics = json.loads(raw_checkpoint.read_text())
@@ -224,7 +306,11 @@ def run_fit_finetune() -> dict:
         raw_checkpoint.write_text(json.dumps(raw_metrics, indent=2, default=str))
         volume.commit()
         progress("raw track complete and checkpointed to Modal volume")
-    output = {"raw": raw_metrics}
+    output = {
+        "device": devices,
+        "aleph_commit": ALEPH_COMMIT,
+        "raw": raw_metrics,
+    }
     progress("raw track complete; starting recovered track")
     output["recovered"] = run_track("aleph_recovered", recovered_features, raw_features)
     (root / "aleph_fit_finetune_metrics.json").write_text(json.dumps(output, indent=2, default=str))
